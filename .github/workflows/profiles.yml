@@ -1,0 +1,99 @@
+name: RMA profile collection
+
+# Collects every agent / agency / broker profile page. Needs Renowned to
+# allowlist the crawler User-Agent first (see README) - until then every
+# shard stops at the first 403.
+on:
+  workflow_dispatch:
+    inputs:
+      types:
+        description: "Profile types (agent,agency,broker)"
+        default: "agent,agency,broker"
+      pages:
+        description: "Pages per profile (overview,reviews,properties)"
+        default: "overview"
+      shards:
+        description: "Parallel jobs (each runs up to ~6h)"
+        default: "10"
+      delay:
+        description: "Seconds between requests per job"
+        default: "2.0"
+      limit:
+        description: "Pages per job, 0 = all (use e.g. 5 to test access)"
+        default: "0"
+
+permissions:
+  contents: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.m.outputs.shards }}
+    steps:
+      - id: m
+        run: python3 -c "import json;print('shards='+json.dumps(list(range(int('${{ inputs.shards }}')))))" >> "$GITHUB_OUTPUT"
+
+  collect:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Collect shard ${{ matrix.shard }}
+        timeout-minutes: 345
+        run: >
+          python -m rma.profiles
+          --shard ${{ matrix.shard }} --shards ${{ inputs.shards }}
+          --types "${{ inputs.types }}" --pages "${{ inputs.pages }}"
+          --delay ${{ inputs.delay }} --limit ${{ inputs.limit }}
+      - name: Save shard output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: data/_bulk/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  publish:
+    needs: collect
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          path: data/_bulk/
+          merge-multiple: true
+      - name: Field inventory, commit, release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          dirs=(data/_bulk/profiles-*)
+          if [ ${#dirs[@]} -eq 0 ]; then echo "No profile data collected (blocked?)"; exit 0; fi
+          D=$(basename "${dirs[-1]}" | sed 's/profiles-//')
+          files=(data/_bulk/profiles-$D/*.jsonl.gz)
+          if [ ${#files[@]} -eq 0 ]; then echo "No pages collected"; exit 0; fi
+          python -m rma.inventory "data/_bulk/profiles-$D"
+          git config user.name "rma-bot"
+          git config user.email "rma-bot@users.noreply.github.com"
+          git add data/profiles
+          git commit -m "Profile field inventory $D" || true
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push
+          gh release create "profiles-$D" "${files[@]}" \
+            --title "Profile pages $D" \
+            --notes "Raw profile page data (${{ inputs.pages }}) collected $D." \
+          || gh release upload "profiles-$D" "${files[@]}" --clobber

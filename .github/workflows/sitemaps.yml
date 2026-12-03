@@ -1,0 +1,56 @@
+name: RMA sitemap snapshot
+
+# Triggered by the Cloudflare scheduler (workflow_dispatch). Suggested cadence: weekly.
+on:
+  workflow_dispatch:
+    inputs:
+      skip_properties:
+        description: "Skip the ~6.7m-URL property sitemap (faster run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rma-sitemaps
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Snapshot sitemaps
+        env:
+          RMA_SKIP_PROPERTIES: ${{ inputs.skip_properties && '1' || '0' }}
+        run: python -m rma.sitemaps
+
+      - name: Commit summaries
+        run: |
+          git config user.name "rma-bot"
+          git config user.email "rma-bot@users.noreply.github.com"
+          git add data/sitemaps
+          git commit -m "Sitemap snapshot $(date -u +%F)" || echo "nothing to commit"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push
+
+      - name: Attach full listing/property URL lists to a Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          D=$(date -u +%F)
+          shopt -s nullglob
+          files=(data/_bulk/sitemaps-$D/*.csv.gz)
+          if [ ${#files[@]} -gt 0 ]; then
+            gh release create "sitemaps-$D" "${files[@]}" \
+              --title "Sitemap URL lists $D" \
+              --notes "Full listing and property URL lists from the $D sitemap snapshot." \
+            || gh release upload "sitemaps-$D" "${files[@]}" --clobber
+          fi

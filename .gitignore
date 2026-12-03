@@ -1,0 +1,4 @@
+data/_bulk/
+__pycache__/
+*.pyc
+.env
