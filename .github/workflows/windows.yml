@@ -1,0 +1,26 @@
+name: Windows one-click launcher
+on:
+  push:
+    paths: ['RUN_RMA.bat', 'scripts/start-local.ps1', 'rma/local.py', 'tests/test_local.py', '.github/workflows/windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Test launcher from a folder containing spaces
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'RMA Local Test'
+          New-Item -ItemType Directory -Path $dest | Out-Null
+          Copy-Item -Path .\* -Destination $dest -Recurse -Force
+          Set-Location $dest
+          $env:RMA_NO_PAUSE = '1'
+          & .\RUN_RMA.bat -SelfTest
+          exit $LASTEXITCODE

@@ -4,6 +4,10 @@ A Python program that runs in **GitHub Actions** and builds an outside-in datase
 
 **Current status:** the sitemap collector has been tested against the live site. A complete entity inventory is included in `data/sitemaps/2026-12-03/` (snapshot date is UTC): **38,500 agents, 9,561 agencies and 993 mortgage brokers**. These are distinct sitemap profile codes, not verified active or paying accounts. Direct HTTP profile requests returned **403 Forbidden** during live testing. Real Chromium browser mode is now the default. The [live GitHub browser check](https://github.com/hdcapital/rma-analysis/actions/runs/47229175892) on 4 December 2026 (Australia/Sydney) also returned **403**, with a DataDome CAPTCHA page. The rendered HTML and screenshot are saved in that run’s diagnostics artifact. Switching to Chromium alone did not resolve access from GitHub. A visible local-browser helper is included, but local access has not been verified. The profile extraction and investment reporting pipeline passes synthetic tests, but its field mappings still need validation on accessible real profiles. It is not currently producing live subscriber, tier or churn figures.
 
+## One-click Windows version
+
+Extract the ZIP, then double-click **RUN_RMA.bat**. It installs Python through Windows App Installer if needed, creates a local environment, installs Chromium, refreshes the inventory, collects up to 100 profile pages in a visible browser, and opens the report. Internet is required. First setup takes several minutes. Keep the extracted folder to retain snapshots; each run makes a new snapshot. Edit `local-settings.json` to change the page limit (0 means all) and delay. `logs/` contains setup and run output. Access failures open a status page with diagnostics. This does not remove the live access limitation described above. See `START_HERE.txt`.
+
 ## Start here — GitHub only
 
 1. Open [Actions](https://github.com/hdcapital/rma-analysis/actions).

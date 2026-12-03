@@ -4,3 +4,7 @@ __pycache__/
 .env
 demo-output/
 data/sitemaps_partial/
+.venv/
+.browsers/
+logs/
+LAST_RUN.html

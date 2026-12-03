@@ -1,0 +1,28 @@
+RATEMYAGENT - ONE CLICK WINDOWS VERSION
+
+1. Right-click the ZIP and choose Extract All.
+2. Open the extracted folder and double-click RUN_RMA.bat.
+
+That's it. No GitHub account or commands needed.
+
+First run installs Python if missing (using Windows App Installer), creates
+an isolated environment, and downloads Chromium. Internet is required.
+If Windows asks for installation approval, approve it to continue.
+Windows 10/11. If App Installer is missing, install Python 3.12-3.14 first.
+
+The launcher refreshes the inventory, opens a visible browser, collects up
+to 100 profile pages and opens the report. First setup may take several
+minutes. Subsequent runs reuse the installed browser and Python packages.
+
+Keep this extracted folder: data/ stores your history for comparisons.
+Each double-click makes a new snapshot. This does not schedule future runs.
+To change the sample, edit local-settings.json: page_limit 1000 for a larger
+sample or 0 for all profiles. A national run can take many hours.
+
+ACCESS LIMITATION
+The GitHub test received a DataDome 403/CAPTCHA block. Your own connection
+may behave differently, but access is not guaranteed. If blocked, collection
+stops and opens a status page with diagnostics. Do not mistake a blocked run
+for zero paying subscribers. The live field mappings remain unverified.
+
+For errors, keep the logs/ folder. Do not delete data/ between monthly runs.

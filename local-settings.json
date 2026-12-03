@@ -1,0 +1,5 @@
+{
+  "page_limit": 100,
+  "delay_seconds": 3,
+  "refresh_inventory": true
+}
