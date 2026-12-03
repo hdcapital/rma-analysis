@@ -1,0 +1,42 @@
+name: RMA browser access check
+on:
+  # Run once on installation/update of this diagnostic workflow, or manually.
+  push:
+    branches: [main]
+    paths: ['.github/workflows/browser-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Chromium
+        run: |
+          python -m pip install -r requirements-browser.txt
+          python -m playwright install --with-deps chromium
+      - name: Try one public profile with a normal browser
+        run: >-
+          python -m rma.browser
+          https://www.ratemyagent.com.au/real-estate-agent/jacob-hosking-dc601/sales/overview
+          --output data/_bulk/browser-probe
+      - name: Report access result
+        if: always()
+        run: |
+          if [ -f data/_bulk/browser-probe/summary.md ]; then
+            cat data/_bulk/browser-probe/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Browser setup failed before the site could be tested.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-access-diagnostics
+          path: data/_bulk/browser-probe/
+          if-no-files-found: ignore
+          retention-days: 14

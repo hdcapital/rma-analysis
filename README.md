@@ -1,14 +1,14 @@
 # RateMyAgent investment monitor
 
-A Python program that runs in **GitHub Actions** and builds an outside-in dataset on Australian RateMyAgent / Renowned (ASX: RMY). No paid scraping service, database server or Python packages are needed. Python 3.12+.
+A Python program that runs in **GitHub Actions** and builds an outside-in dataset on Australian RateMyAgent / Renowned (ASX: RMY). No paid scraping service or database server is needed. Python 3.12+. Browser collection uses Playwright and Chromium; sitemaps, HTTP collection and analysis use the standard library.
 
-**Current status:** the sitemap collector has been tested against the live site. A complete entity inventory is included in `data/sitemaps/2026-12-03/` (snapshot date is UTC): **38,500 agents, 9,561 agencies and 993 mortgage brokers**. These are distinct sitemap profile codes, not verified active or paying accounts. Profile pages returned **403 Forbidden** during live testing. The profile extraction and investment reporting pipeline passes synthetic tests, but its field mappings still need validation on accessible real profiles. It is not currently producing live subscriber, tier or churn figures.
+**Current status:** the sitemap collector has been tested against the live site. A complete entity inventory is included in `data/sitemaps/2026-12-03/` (snapshot date is UTC): **38,500 agents, 9,561 agencies and 993 mortgage brokers**. These are distinct sitemap profile codes, not verified active or paying accounts. Direct HTTP profile requests returned **403 Forbidden** during live testing. Real Chromium browser mode is now the default; its separate access-check workflow records whether a GitHub runner can load and parse a real profile. A browser is not a guaranteed fix for server-side access restrictions. The profile extraction and investment reporting pipeline passes synthetic tests, but its field mappings still need validation on accessible real profiles. It is not currently producing live subscriber, tier or churn figures.
 
 ## Start here — GitHub only
 
 1. Open [Actions](https://github.com/hdcapital/rma-analysis/actions).
 2. Choose **RMA sitemap snapshot → Run workflow**. Leave “skip properties” ticked for a quicker run. The inventory and history are saved under `data/sitemaps/`. A weekly GitHub schedule is already included (Sunday 18:43 UTC).
-3. To check profile access, choose **RMA profile collection → Run workflow**, with `types=agent`, `pages=overview`, `shards=1`, `delay=3`, `limit=5`. A refusal fails the run and preserves diagnostics; it never generates a zero-subscriber result.
+3. First choose **RMA browser access check → Run workflow**. It tries one public profile and saves `result.json`, rendered HTML and failure screenshots in the **browser-access-diagnostics** artifact. A green result means that profile loaded and parsed, not that its tier mappings are verified. Then choose **RMA profile collection → Run workflow**, with `transport=browser`, `types=agent`, `pages=overview`, `shards=1`, `delay=3`, `limit=5`. A refusal fails the run and preserves diagnostics; it never generates a zero-subscriber result.
 4. When profile access works, inspect the `field_inventory.csv` artifact and check the extracted fields against a few real profiles. Configure mappings as described below. Then use `limit=1000` for a repeatable sample, or `limit=0` for the entire eligible inventory.
 5. Enable the monthly schedule by setting **Settings → Secrets and variables → Actions → Variables → New repository variable**: `RMA_PROFILE_ACCESS = enabled`. The monthly run is on the 2nd at 18:17 UTC (the 3rd in eastern Australia), using one job, a three-second delay and a 1,000-page sample. It remains disabled until this variable is set. Edit the workflow defaults if you want a different recurring sample size.
 6. After a successful profile run, read the **Actions run summary** and download **investor-reports-…**. Unzip it and open **report.html**. Tables are searchable and sortable, and can be downloaded as CSVs. Normalised snapshots and reports are also committed under `data/analysis/`, so subsequent runs can compare them.
@@ -32,19 +32,37 @@ If Actions says repository writes are restricted, allow **Read and write permiss
 
 The HTML report includes all these tables. Empty tables have a `no_rows` header rather than fabricated records. No profile data means **no analytical snapshot**.
 
+## Browser mode
+
+Browser collection is now the default in both the CLI and GitHub profile workflow. It launches **real Chromium**, executes JavaScript, waits for the visible heading, and retains the same browser context (including normal cookies) between profile visits within a shard. It saves the rendered DOM and preserves original server-embedded JSON if hydration removes it. Each page records its transport, final URL, browser readiness and main-document status.
+
+On GitHub, browser installation is automatic. Select `transport=http` to use the original HTTP collector. A scheduled run also uses the browser once `RMA_PROFILE_ACCESS=enabled` is set; it remains gated until access is established.
+
+For a visible browser on your computer:
+
+```bash
+python -m pip install -r requirements-browser.txt
+python -m playwright install chromium
+python -m rma.browser https://www.ratemyagent.com.au/real-estate-agent/jacob-hosking-dc601/sales/overview --headed
+```
+
+On Windows, double-click **install_browser.bat**, then **test_access.bat**. The access check does not need a sitemap inventory. For collection, add `--headed` to the usual `python -m rma.profiles` command. Headed mode needs a desktop; GitHub uses headless Chromium.
+
+The browser uses Chromium's actual user agent and normal session cookies. It does not modify automation fingerprints, use rotating proxies, import login sessions or solve CAPTCHAs. A 401/403/429 or verification page stops the run and saves diagnostics. A heading timeout is a rendering failure, not an empty profile. Failed attempts never count as subscriber churn. Browser tests exercise real JavaScript rendering against intercepted local fixtures; the separate live probe tests access from GitHub without a bulk crawl.
+
 ## Access and collection behaviour
 
-The collector identifies itself as:
+The HTTP collector and robots checks identify the research crawler as:
 
 ```text
 hdcp-research-bot/1.0 (+https://hdcp.com.au)
 ```
 
-Profile access currently needs Renowned to permit the crawler, for example by allowlisting its requests and agreeing a rate, or by providing an authorised HTML/data export. It may need to allow the runner's source IP as well as the User-Agent. The program does not bypass bot protection, rotate proxies, use private API endpoints or impersonate a browser. It checks `robots.txt`, limits requests to the public Australian HTTPS host, retries transient failures with backoff/Retry-After and stops on 401/403.
+If normal browser access is also refused, profile access needs Renowned to permit collection, for example by allowlisting the requests and agreeing a rate, or by providing an authorised HTML/data export. It may need to allow the runner's source IP as well as the User-Agent. The program does not bypass access restrictions or replay private API calls. Browser mode lets the site's own scripts make the requests needed to display a public page. It checks `robots.txt`, limits requests to the public Australian HTTPS host, retries transient failures with backoff/Retry-After and stops on 401/403.
 
 Manual profile jobs can use 1–10 shards; at most **two** run concurrently. A shard number is a partition, not necessarily a simultaneous worker. Overall concurrent request rate is at most `2 / delay`, and initially `1 / delay` with the default one-job setting. Keep it within the agreed rate. Full collections may exceed GitHub's six-hour per-job limit: use more shards, or smaller runs. There is no automatic crawl through every historical review or property page: the collector saves the requested overview/reviews/properties page and the server-embedded data visible there, without inventing pagination/API endpoints. Review and property histories are always marked incomplete.
 
-Raw compressed HTML/JSON and field inventories are saved as Actions artifacts (90-day retention, subject to repository settings). Download raw artifacts if you need a permanent archive. Normalised snapshots remain in Git history. The existing sitemap workflow additionally preserves large listing/property URL lists in GitHub Releases. Repository contents and Releases have this repository's visibility.
+Raw compressed HTML/JSON, browser failure diagnostics and field inventories are saved as Actions artifacts (90-day retention for collections; 14 days for the one-page browser check, subject to repository settings). Download raw artifacts if you need a permanent archive. Normalised snapshots remain in Git history. The existing sitemap workflow additionally preserves large listing/property URL lists in GitHub Releases. Repository contents and Releases have this repository's visibility.
 
 The limit is **pages per shard**, not agents. An overview-only one-shard 1,000-page run provides up to 1,000 agent observations. The deterministic hash ordering avoids an alphabetical sample and usually revisits the same panel. Additions/removals can move the sample boundary; coverage and matched counts are reported and no national extrapolation is performed. Sales and leasing versions of the same agent are deduplicated by stable profile code; investment analysis currently uses sales-agent overviews only. Agencies and brokers remain available in the raw collector and sitemap inventory.
 
@@ -67,7 +85,7 @@ Populate `config/reported_revenue.csv` only with a sourced annualised revenue fi
 
 ## Validate and adapt profile extraction
 
-The live profile schema is **not yet validated**, because collection was refused. Do this before interpreting the results:
+The live profile schema is **not yet validated**. A successful browser load still needs the field checks below before the metrics can be trusted. Do this before interpreting the results:
 
 1. Obtain a small successful collection with known free and paid profiles. Download a raw `shard-XX.jsonl.gz` and inspect `field_inventory.csv`.
 2. Inspect the agent's own object in `ng_state` or JSON-LD. Automatic selection requires the object's `agentCode`, `agentId`, `code`, `id`, `profileCode` or canonical URL to match the current profile. Competitor objects cannot supply the subject's plan. JSON objects keyed only by a parent code, or using an unrecognised identity field, require a small adapter change in `rma/normalise.py` after inspecting the real schema.
@@ -96,6 +114,8 @@ Changing analysis configuration changes its hash and suppresses cross-version ti
 From this repository's folder:
 
 ```bash
+python -m pip install -r requirements-browser.txt
+python -m playwright install chromium
 python -m rma.sitemaps --entities-only
 python -m rma.profiles --types agent --pages overview --limit 5 --delay 3 --snapshot-id check-001
 python -m rma.inventory data/_bulk/profiles-check-001
@@ -106,7 +126,7 @@ For visible review/property pages as well, use `--pages overview,reviews,propert
 
 Reusing the same `--snapshot-id`, shard settings and local raw directory skips previously successful URLs. Failed URLs can be retried. A corrupt gzip checkpoint fails loudly instead of silently discarding data. GitHub re-runs do **not** automatically restore an earlier run's raw artifacts: download those first if resuming locally. Each new workflow run has a unique snapshot identifier, including runs on the same day. Limited sitemap tests use a separate `sitemaps_partial/` directory and cannot replace the complete baseline. Failed sitemap fetches never produce a completed inventory. Same-day sitemap history is updated rather than appended twice.
 
-Windows helpers `run_sitemaps.bat` and `test_access.bat` remain available.
+Windows helpers `run_sitemaps.bat`, `install_browser.bat` and `test_access.bat` are available.
 
 ## Tests and example report
 
@@ -124,3 +144,5 @@ Open `demo-output/analysis/demo-2026-12/report.html`. It is prominently marked *
 - [Renowned pricing](https://renowned.com/au/pricing): current plan names and illustrative prices.
 - [RateMyAgent premium profile explanation](https://www.ratemyagent.com.au/blog/post/premium-profile): historical product description; not used as current pricing.
 - [GitHub workflow triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
+
+Browser implementation reference: [Playwright Python CI](https://playwright.dev/python/docs/ci), [browser installation](https://playwright.dev/python/docs/browsers), and [page navigation](https://playwright.dev/python/docs/api/class-page).

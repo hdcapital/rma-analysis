@@ -1,7 +1,7 @@
 """Collect everything on each agent / agency / broker profile page.
 
-Needs Renowned to allowlist the crawler's User-Agent (see config.USER_AGENT).
-Until then the site answers 403 and this script stops with exit code 3.
+Browser mode renders JavaScript in Chromium; HTTP mode remains available.
+Both stop with exit code 3 if access is refused or verification is required.
 
 For each page it keeps, untouched:
   - ng_state:  the JSON the site embeds for its app (all API data used to draw the page)
@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import zlib
+from contextlib import ExitStack
 
 from . import config
 from .http import Blocked, get
@@ -36,9 +37,18 @@ PATH_PREFIX = {"agent": "real-estate-agent", "agency": "real-estate-agency",
                "broker": "mortgage-broker"}
 
 
-def extract(page_html):
+def extract(page_html, server_html=None):
     """Retain raw HTML and embedded data for reproducible extraction."""
-    return embedded(page_html)
+    rec = embedded(page_html)
+    if server_html:
+        original = embedded(server_html)
+        rec["server_html"] = server_html
+        rec["embedded_sources"] = {}
+        for key in ("ng_state", "ld_json"):
+            if not rec.get(key) and original.get(key):
+                rec[key] = original[key]
+                rec["embedded_sources"][key] = "server_html"
+    return rec
 
 
 def latest_entities():
@@ -74,12 +84,16 @@ def main():
                     help="comma list: overview,reviews,properties")
     ap.add_argument("--limit", type=int, default=0, help="stop after N pages (testing)")
     ap.add_argument("--delay", type=float, default=config.PROFILE_DELAY)
+    ap.add_argument("--transport", choices=("browser", "http"), default="browser")
+    ap.add_argument("--headed", action="store_true", help="Show Chromium locally (browser mode only)")
     ap.add_argument("--snapshot-id", default=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ"))
     args = ap.parse_args()
     if not 1 <= args.shards <= 10 or not 0 <= args.shard < args.shards or args.limit < 0 or args.delay < 1:
         ap.error("Require 1–10 shards, 0 <= shard < shards, limit >= 0 and delay >= 1 second")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.snapshot_id):
         ap.error("Invalid snapshot-id")
+    if args.headed and args.transport != "browser":
+        ap.error("--headed requires --transport browser")
 
     snap, entities = latest_entities()
     types = set(args.types.split(","))
@@ -104,6 +118,7 @@ def main():
                 "inventory_sales_agents": sum(e["entity_type"] == "agent" and "sales" in e["verticals"] for e in entities),
                 "planned_pages": min(planned, args.limit) if args.limit else planned,
                 "limit": args.limit, "types": sorted(types), "pages": pages,
+                "transport": args.transport,
                 "sitemap_snapshot": os.path.basename(os.path.dirname(snap)),
                 "sampling": "Deterministic hash panel; limited runs are not a census"}
     with open(os.path.join(out_dir, f"shard-{args.shard:02d}.manifest.json"), "w") as f:
@@ -115,7 +130,7 @@ def main():
             with gzip.open(out_path, "rt", encoding="utf-8") as f:
                 for line in f:
                     rec = json.loads(line)
-                    if rec.get("status") == 200:
+                    if rec.get("status") == 200 and not rec.get("error"):
                         done.add(rec["url"])
         except (EOFError, OSError, json.JSONDecodeError) as exc:
             sys.exit(f"Corrupt checkpoint {out_path}: {exc}. Preserve it and start a new snapshot-id.")
@@ -124,7 +139,14 @@ def main():
 
     fetched = errors = considered = 0
     first_ok = False
-    with gzip.open(out_path, "at", encoding="utf-8") as out:
+    with ExitStack() as stack:
+        browser = None
+        if args.transport == "browser":
+            from .browser import BrowserFetcher
+            browser = stack.enter_context(BrowserFetcher(headed=args.headed,
+                diagnostics=os.path.join(out_dir, f"diagnostics-{args.shard:02d}")))
+        fetch = browser.get if browser else get
+        out = stack.enter_context(gzip.open(out_path, "at", encoding="utf-8"))
         for e in todo:
             for vertical, page, url in page_urls(e, pages):
                 if args.limit and considered >= args.limit:
@@ -132,36 +154,43 @@ def main():
                 considered += 1
                 if url in done:
                     continue
-                blocked = None
+                blocked, stop_code = None, 0
                 try:
-                    status, body = get(url, delay=args.delay)
+                    status, body = fetch(url, delay=args.delay)
                 except Blocked as b:
                     blocked = str(b)
+                    stop_code = 3
                     status, body = b.status, None
                     if not first_ok:
                         print(
-                            "\nBLOCKED: RateMyAgent refused the crawler (" + str(b) + ").\n"
-                            "Renowned needs to allowlist this User-Agent in their bot protection:\n"
-                            f"    {config.USER_AGENT}\n", file=sys.stderr)
+                            f"\nBLOCKED ({args.transport}): {b}.\n"
+                            "Access must be resolved before collection can continue. See saved diagnostics.\n", file=sys.stderr)
                     else:
                         print(f"\nBlocked part-way ({b}); progress saved, re-run to resume.",
                               file=sys.stderr)
+                except RuntimeError as exc:
+                    blocked, stop_code = str(exc), 2
+                    status, body = None, None
+                    print(blocked, file=sys.stderr)
                 rec = {"url": url, "entity_type": e["entity_type"], "code": e["code"],
                        "slug": e["slug"], "vertical": vertical, "page": page,
                        "fetched_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-                       "status": status, "sitemap_snapshot": os.path.basename(os.path.dirname(snap))}
+                       "status": status, "transport": args.transport,
+                       "sitemap_snapshot": os.path.basename(os.path.dirname(snap))}
+                if browser:
+                    rec["browser"] = dict(browser.last_metadata)
                 if blocked:
                     rec["error"] = blocked
                 if body:
                     first_ok = True
-                    rec.update(extract(body))
+                    rec.update(extract(body, browser.server_html if browser else None))
                 else:
                     errors += 1
                 out.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
                 fetched += 1
                 if blocked:
                     out.flush()
-                    sys.exit(3)
+                    sys.exit(stop_code)
                 if fetched % 250 == 0:
                     out.flush()
                     print(f"  {fetched:,} pages ({errors} errors)")

@@ -1,7 +1,6 @@
 @echo off
-REM Checks whether RateMyAgent lets our crawler in (fetches 5 profile pages).
-REM Run run_sitemaps.bat once first.
+REM Run install_browser.bat once first. This probe needs no sitemap inventory.
 cd /d "%~dp0"
-python -m rma.profiles --limit 5 --types agent
-if errorlevel 3 (echo. & echo NOT ALLOWLISTED YET - see message above.) else (echo. & echo ACCESS OK - profile pages were collected.)
+python -m rma.browser https://www.ratemyagent.com.au/real-estate-agent/jacob-hosking-dc601/sales/overview --headed
+if errorlevel 1 (echo Browser check did not collect a verified profile. See diagnostics.) else (echo ACCESS OK - browser loaded and parsed the public profile.)
 pause

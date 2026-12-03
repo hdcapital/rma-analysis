@@ -4,6 +4,11 @@ on:
     - cron: '17 18 2 * *'
   workflow_dispatch:
     inputs:
+      transport:
+        description: 'Browser renders JavaScript in Chromium; HTTP is the original collector'
+        type: choice
+        options: [browser, http]
+        default: browser
       types:
         description: 'Profile types (agent,agency,broker)'
         default: 'agent'
@@ -37,6 +42,7 @@ jobs:
       types: ${{ steps.plan.outputs.types }}
       pages: ${{ steps.plan.outputs.pages }}
       snapshot: ${{ steps.plan.outputs.snapshot }}
+      transport: ${{ steps.plan.outputs.transport }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -49,6 +55,7 @@ jobs:
           LIMIT: ${{ inputs.limit || '1000' }}
           TYPES: ${{ inputs.types || 'agent' }}
           PAGES: ${{ inputs.pages || 'overview' }}
+          TRANSPORT: ${{ inputs.transport || 'browser' }}
         run: |
           python - <<'PY'
           import os, json, datetime as dt
@@ -56,8 +63,9 @@ jobs:
           assert 1 <= n <= 10 and delay >= 1 and limit >= 0
           assert set(os.environ['TYPES'].split(',')) <= {'agent', 'agency', 'broker'}
           assert set(os.environ['PAGES'].split(',')) <= {'overview', 'reviews', 'properties'}
+          assert os.environ['TRANSPORT'] in {'browser', 'http'}
           values = {'matrix': json.dumps(list(range(n))), 'shards': n, 'delay': delay, 'limit': limit,
-                    'types': os.environ['TYPES'], 'pages': os.environ['PAGES'],
+                    'types': os.environ['TYPES'], 'pages': os.environ['PAGES'], 'transport': os.environ['TRANSPORT'],
                     'snapshot': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H%M%SZ') + '-' + os.environ['GITHUB_RUN_ID']}
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               for k, v in values.items():
@@ -88,6 +96,11 @@ jobs:
         with:
           name: inventory
           path: data/sitemaps/
+      - name: Install Chromium browser
+        if: needs.plan.outputs.transport == 'browser'
+        run: |
+          python -m pip install -r requirements-browser.txt
+          python -m playwright install --with-deps chromium
       - name: Collect public pages (stop on refusal)
         env:
           SHARD: ${{ matrix.shard }}
@@ -97,10 +110,11 @@ jobs:
           DELAY: ${{ needs.plan.outputs.delay }}
           LIMIT: ${{ needs.plan.outputs.limit }}
           SNAPSHOT: ${{ needs.plan.outputs.snapshot }}
+          TRANSPORT: ${{ needs.plan.outputs.transport }}
         run: >-
           python -m rma.profiles --shard "$SHARD" --shards "$SHARDS"
           --types "$TYPES" --pages "$PAGES" --delay "$DELAY" --limit "$LIMIT"
-          --snapshot-id "$SNAPSHOT"
+          --snapshot-id "$SNAPSHOT" --transport "$TRANSPORT"
       - name: Preserve successes and failure diagnostics
         if: always()
         uses: actions/upload-artifact@v4
