@@ -1,0 +1,31 @@
+{
+  "schema_version": "1",
+  "dormant_after_days": 180,
+  "max_comparison_gap_days": 62,
+  "profile_object_paths": [],
+  "field_paths": {},
+  "annual_price_scenarios_aud": {
+    "free": [0, 0],
+    "build": [648, 720],
+    "amplify": [1296, 1440],
+    "attract": [1458, 1620],
+    "paid_unknown": [648, 1620]
+  },
+  "pricing_source": "https://renowned.com/au/pricing",
+  "pricing_checked_on": "2026-12-04",
+  "pricing_note": "Illustrative annual vs monthly list-price scenarios, not actual contracted ARR. Tax basis unverified; no GST adjustment. Discounts, trials, agency/network bundles and extra products are not observable. Premium does not distinguish Amplify from Attract. Refresh before relying on estimates.",
+  "realisation_factor": 1.0,
+  "franchise_patterns": {
+    "Ray White": "\\bray\\s*white\\b",
+    "LJ Hooker": "\\bl\\.?\\s*j\\.?\\s*hooker\\b",
+    "Harcourts": "\\bharcourts\\b",
+    "Raine & Horne": "\\braine\\s*(?:&|and)\\s*horne\\b",
+    "Belle Property": "\\bbelle\\s*property\\b",
+    "McGrath": "\\bmcgrath\\b",
+    "RE/MAX": "\\bre[ /-]?max\\b",
+    "Century 21": "\\bcentury\\s*21\\b",
+    "First National": "\\bfirst\\s*national\\b",
+    "Elders": "\\belders\\b",
+    "Stone": "\\bstone\\s*real\\s*estate\\b"
+  }
+}

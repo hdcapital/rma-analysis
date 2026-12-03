@@ -2,3 +2,5 @@ data/_bulk/
 __pycache__/
 *.pyc
 .env
+demo-output/
+data/sitemaps_partial/

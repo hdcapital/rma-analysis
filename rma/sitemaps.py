@@ -22,6 +22,9 @@ import gzip
 import os
 import re
 import sys
+import json
+import xml.etree.ElementTree as ET
+from urllib.parse import urlsplit
 
 from . import config
 from .http import Blocked, get
@@ -47,22 +50,30 @@ def group_name(url):
 
 def fetch(url):
     status, body = get(url, delay=config.SITEMAP_DELAY)
-    if body is None:
-        print(f"  ! {status} {url}", file=sys.stderr)
-    return body or ""
+    if status != 200 or not body:
+        raise RuntimeError(f"Incomplete sitemap fetch: {status} {url}; no completed snapshot will be written")
+    root = ET.fromstring(body)
+    if root.tag.rsplit("}", 1)[-1] not in {"urlset", "sitemapindex"}:
+        raise ValueError(f"Not a sitemap: {url}")
+    return body
+
+
+def child_sitemaps(xml):
+    root = ET.fromstring(xml)
+    if root.tag.rsplit("}", 1)[-1] != "sitemapindex":
+        return []
+    return [n.text.strip() for item in root for n in item
+            if n.tag.rsplit("}", 1)[-1] == "loc" and n.text]
 
 
 def iter_urls(xml):
-    blocks = URL_BLOCK.findall(xml)
-    if blocks:
-        for b in blocks:
-            loc = LOC.search(b)
-            lm = LASTMOD.search(b)
-            if loc:
-                yield loc.group(1).strip(), (lm.group(1).strip() if lm else "")
-    else:
-        for loc in LOC.findall(xml):
-            yield loc.strip(), ""
+    root = ET.fromstring(xml)
+    if root.tag.rsplit("}", 1)[-1] != "urlset":
+        raise ValueError("Expected a URL sitemap, got a nested index")
+    for item in root:
+        values = {n.tag.rsplit("}", 1)[-1]: (n.text or "").strip() for n in item}
+        if values.get("loc"):
+            yield values["loc"], values.get("lastmod", "")
 
 
 def code_of(slug):
@@ -84,17 +95,35 @@ def main():
     ap.add_argument("--max-children", type=int, default=0,
                     help="testing: only read the first N child sitemaps per group")
     ap.add_argument("--skip-properties", action="store_true")
+    ap.add_argument("--entities-only", action="store_true", help="Collect complete agent/agency/broker inventory; skip listings and geography")
     args = ap.parse_args()
+    if args.max_children < 0:
+        ap.error("max-children must be nonnegative")
     skip_props = args.skip_properties or config.SKIP_PROPERTIES
 
     today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-    out = os.path.join(config.DATA_DIR, "sitemaps", today)
+    namespace = "sitemaps_partial" if args.max_children else "sitemaps"
+    out = os.path.join(config.DATA_DIR, namespace, today)
     bulk = os.path.join(config.DATA_DIR, "_bulk", f"sitemaps-{today}")
+    old_manifest = os.path.join(out, "manifest.json")
+    if args.entities_only and not args.max_children and os.path.exists(old_manifest):
+        with open(old_manifest, encoding="utf-8") as f:
+            previous_manifest = json.load(f)
+        if previous_manifest.get("entity_scope_complete") and not previous_manifest.get("entities_only", True):
+            print(f"Reusing today's broader complete snapshot: {out} (preserving listing/property data)")
+            return
     os.makedirs(out, exist_ok=True)
     os.makedirs(bulk, exist_ok=True)
 
     root = fetch(f"{config.BASE}/sitemap.xml")
-    groups = SITEMAP_LOC.findall(root)
+    groups = child_sitemaps(root)
+    if not groups:
+        raise ValueError("Root sitemap has no groups")
+    entity_groups = {"sales-agents", "agencies-sales", "agencies-leasing", "finance-agents"}
+    if not entity_groups <= {group_name(g) for g in groups}:
+        raise ValueError("Expected profile sitemap groups missing: review changed sitemap structure")
+    if args.entities_only:
+        groups = [g for g in groups if group_name(g) in entity_groups]
     print(f"{len(groups)} sitemap groups")
 
     entities = {}  # (type, slug) -> dict
@@ -118,7 +147,7 @@ def main():
             print(f"- {group}: skipped")
             continue
         idx = fetch(gurl)
-        children = SITEMAP_LOC.findall(idx) or [gurl]
+        children = child_sitemaps(idx) or [gurl]
         if args.max_children:
             children = children[: args.max_children]
         n_urls = 0
@@ -127,7 +156,7 @@ def main():
             xml = idx if child == gurl else fetch(child)
             for url, lastmod in iter_urls(xml):
                 n_urls += 1
-                path = url.replace(config.BASE, "").strip("/").split("/")
+                path = urlsplit(url).path.strip("/").split("/")
                 if is_bulk:
                     bulk_writer(group).writerow([url, lastmod])
                 head = path[0] if path else ""
@@ -136,10 +165,12 @@ def main():
                 elif head in ENTITY_PATHS and len(path) >= 2:
                     etype = ENTITY_PATHS[head]
                     slug = path[1]
-                    e = entities.setdefault((etype, slug), {
+                    e = entities.setdefault((etype, code_of(slug)), {
                         "entity_type": etype, "code": code_of(slug), "slug": slug,
                         "name_from_slug": name_of(slug), "verticals": set(),
                         "pages": set(), "groups": set(), "lastmod_max": ""})
+                    if len(slug) > len(e["slug"]):
+                        e["slug"], e["name_from_slug"] = slug, name_of(slug)
                     if len(path) >= 3:
                         e["verticals"].add(path[2])
                     if len(path) >= 4:
@@ -206,9 +237,11 @@ def main():
     current = {(e["entity_type"], e["code"]): e["slug"] for e in entities.values()}
     prev_dirs = sorted(d for d in glob.glob(os.path.join(config.DATA_DIR, "sitemaps", "*-*-*"))
                        if os.path.basename(d) < today
-                       and os.path.exists(os.path.join(d, "entities.csv.gz")))
+                       and os.path.exists(os.path.join(d, "entities.csv.gz"))
+                       and os.path.exists(os.path.join(d, "manifest.json"))
+                       and json.load(open(os.path.join(d, "manifest.json"))).get("entity_scope_complete"))
     added = removed = []
-    if prev_dirs:
+    if prev_dirs and not args.max_children:
         with gzip.open(os.path.join(prev_dirs[-1], "entities.csv.gz"), "rt", encoding="utf-8") as f:
             prev = {(r["entity_type"], r["code"]): r["slug"] for r in csv.DictReader(f)}
         added = sorted(set(current) - set(prev))
@@ -233,19 +266,27 @@ def main():
         "agents_with_reviews_page": with_reviews["agent"],
         "agencies_with_reviews_page": with_reviews["agency"],
         "entities_added": len(added), "entities_removed": len(removed),
-        "listing_urls_sales_active": sum(n for g, n in gc.items() if g.startswith("sales-listings-active")),
-        "listing_urls_sales_sold": sum(n for g, n in gc.items() if g.startswith("sales-listings-sold")),
-        "listing_urls_leasing": sum(n for g, n in gc.items() if g.startswith("leasing-listings")),
+        "listing_urls_sales_active": sum(n for g, n in gc.items() if g.startswith("sales-listings-active")) if not args.entities_only else "",
+        "listing_urls_sales_sold": sum(n for g, n in gc.items() if g.startswith("sales-listings-sold")) if not args.entities_only else "",
+        "listing_urls_leasing": sum(n for g, n in gc.items() if g.startswith("leasing-listings")) if not args.entities_only else "",
         "property_urls": gc.get("properties", ""),
-        "partial_run": int(bool(args.max_children) or skip_props),
+        "partial_run": int(bool(args.max_children) or skip_props or args.entities_only),
     }
-    hist = os.path.join(config.DATA_DIR, "sitemaps", "history.csv")
-    new = not os.path.exists(hist)
-    with open(hist, "a", newline="", encoding="utf-8") as f:
+    hist = os.path.join(config.DATA_DIR, namespace, "history.csv")
+    history = []
+    if os.path.exists(hist):
+        with open(hist, newline="", encoding="utf-8") as f:
+            history = [r for r in csv.DictReader(f) if r["date"] != today]
+    with open(hist, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(row))
-        if new:
-            w.writeheader()
+        w.writeheader()
+        w.writerows(history)
         w.writerow(row)
+    with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump({"snapshot_date": today, "entity_scope_complete": not bool(args.max_children),
+                   "groups_collected": [g for g, _, _ in group_counts], "entities_only": args.entities_only,
+                   "properties_skipped": skip_props or args.entities_only,
+                   "notes": "Sitemap membership is not subscription status, activity, or verified churn."}, f, indent=2)
     print("done:", row)
 
 

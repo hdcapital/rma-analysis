@@ -1,99 +1,161 @@
 name: RMA profile collection
-
-# Collects every agent / agency / broker profile page. Needs Renowned to
-# allowlist the crawler User-Agent first (see README) - until then every
-# shard stops at the first 403.
 on:
+  schedule:
+    - cron: '17 18 2 * *'
   workflow_dispatch:
     inputs:
       types:
-        description: "Profile types (agent,agency,broker)"
-        default: "agent,agency,broker"
+        description: 'Profile types (agent,agency,broker)'
+        default: 'agent'
       pages:
-        description: "Pages per profile (overview,reviews,properties)"
-        default: "overview"
+        description: 'Pages per profile; include overview for investor reports'
+        default: 'overview'
       shards:
-        description: "Parallel jobs (each runs up to ~6h)"
-        default: "10"
+        description: 'Jobs (1-10); total request rate is jobs / delay'
+        default: '1'
       delay:
-        description: "Seconds between requests per job"
-        default: "2.0"
+        description: 'Seconds between requests per job (minimum 1)'
+        default: '3'
       limit:
-        description: "Pages per job, 0 = all (use e.g. 5 to test access)"
-        default: "0"
-
+        description: 'Pages per job; 1000 = sample, 0 = complete inventory'
+        default: '1000'
 permissions:
   contents: write
-
+concurrency:
+  group: rma-data-writer
+  cancel-in-progress: false
 jobs:
   plan:
+    if: github.event_name == 'workflow_dispatch' || vars.RMA_PROFILE_ACCESS == 'enabled'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     outputs:
-      shards: ${{ steps.m.outputs.shards }}
-    steps:
-      - id: m
-        run: python3 -c "import json;print('shards='+json.dumps(list(range(int('${{ inputs.shards }}')))))" >> "$GITHUB_OUTPUT"
-
-  collect:
-    needs: plan
-    runs-on: ubuntu-latest
-    timeout-minutes: 355
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      shards: ${{ steps.plan.outputs.shards }}
+      delay: ${{ steps.plan.outputs.delay }}
+      limit: ${{ steps.plan.outputs.limit }}
+      types: ${{ steps.plan.outputs.types }}
+      pages: ${{ steps.plan.outputs.pages }}
+      snapshot: ${{ steps.plan.outputs.snapshot }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - name: Collect shard ${{ matrix.shard }}
-        timeout-minutes: 345
-        run: >
-          python -m rma.profiles
-          --shard ${{ matrix.shard }} --shards ${{ inputs.shards }}
-          --types "${{ inputs.types }}" --pages "${{ inputs.pages }}"
-          --delay ${{ inputs.delay }} --limit ${{ inputs.limit }}
-      - name: Save shard output
+          python-version: '3.12'
+      - id: plan
+        env:
+          SHARDS: ${{ inputs.shards || '1' }}
+          DELAY: ${{ inputs.delay || '3' }}
+          LIMIT: ${{ inputs.limit || '1000' }}
+          TYPES: ${{ inputs.types || 'agent' }}
+          PAGES: ${{ inputs.pages || 'overview' }}
+        run: |
+          python - <<'PY'
+          import os, json, datetime as dt
+          n, delay, limit = int(os.environ['SHARDS']), float(os.environ['DELAY']), int(os.environ['LIMIT'])
+          assert 1 <= n <= 10 and delay >= 1 and limit >= 0
+          assert set(os.environ['TYPES'].split(',')) <= {'agent', 'agency', 'broker'}
+          assert set(os.environ['PAGES'].split(',')) <= {'overview', 'reviews', 'properties'}
+          values = {'matrix': json.dumps(list(range(n))), 'shards': n, 'delay': delay, 'limit': limit,
+                    'types': os.environ['TYPES'], 'pages': os.environ['PAGES'],
+                    'snapshot': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H%M%SZ') + '-' + os.environ['GITHUB_RUN_ID']}
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              for k, v in values.items():
+                  f.write(f'{k}={v}\n')
+          PY
+      - name: Refresh complete entity inventory
+        run: python -m rma.sitemaps --entities-only
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inventory
+          path: data/sitemaps/
+          overwrite: true
+  collect:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: true
+      max-parallel: 2
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: inventory
+          path: data/sitemaps/
+      - name: Collect public pages (stop on refusal)
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
+          TYPES: ${{ needs.plan.outputs.types }}
+          PAGES: ${{ needs.plan.outputs.pages }}
+          DELAY: ${{ needs.plan.outputs.delay }}
+          LIMIT: ${{ needs.plan.outputs.limit }}
+          SNAPSHOT: ${{ needs.plan.outputs.snapshot }}
+        run: >-
+          python -m rma.profiles --shard "$SHARD" --shards "$SHARDS"
+          --types "$TYPES" --pages "$PAGES" --delay "$DELAY" --limit "$LIMIT"
+          --snapshot-id "$SNAPSHOT"
+      - name: Preserve successes and failure diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: shard-${{ matrix.shard }}
           path: data/_bulk/
           if-no-files-found: ignore
-          retention-days: 30
-
-  publish:
-    needs: collect
-    if: ${{ !cancelled() }}
+          overwrite: true
+          retention-days: 90
+  analyse:
+    needs: [plan, collect]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
+          name: inventory
+          path: data/sitemaps/
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
           path: data/_bulk/
           merge-multiple: true
-      - name: Field inventory, commit, release
+      - name: Build reports and field inventory
         env:
-          GH_TOKEN: ${{ github.token }}
+          SNAPSHOT: ${{ needs.plan.outputs.snapshot }}
         run: |
-          shopt -s nullglob
-          dirs=(data/_bulk/profiles-*)
-          if [ ${#dirs[@]} -eq 0 ]; then echo "No profile data collected (blocked?)"; exit 0; fi
-          D=$(basename "${dirs[-1]}" | sed 's/profiles-//')
-          files=(data/_bulk/profiles-$D/*.jsonl.gz)
-          if [ ${#files[@]} -eq 0 ]; then echo "No pages collected"; exit 0; fi
-          python -m rma.inventory "data/_bulk/profiles-$D"
-          git config user.name "rma-bot"
-          git config user.email "rma-bot@users.noreply.github.com"
-          git add data/profiles
-          git commit -m "Profile field inventory $D" || true
-          git pull --rebase origin "${GITHUB_REF_NAME}"
-          git push
-          gh release create "profiles-$D" "${files[@]}" \
-            --title "Profile pages $D" \
-            --notes "Raw profile page data (${{ inputs.pages }}) collected $D." \
-          || gh release upload "profiles-$D" "${files[@]}" --clobber
+          python -m rma.inventory "data/_bulk/profiles-$SNAPSHOT"
+          python -m rma.analyse "data/_bulk/profiles-$SNAPSHOT" --snapshot-id "$SNAPSHOT"
+          cat "data/analysis/$SNAPSHOT/report.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: investor-reports-${{ needs.plan.outputs.snapshot }}
+          path: |
+            data/analysis/${{ needs.plan.outputs.snapshot }}/
+            data/profiles/${{ needs.plan.outputs.snapshot }}/
+          if-no-files-found: ignore
+          retention-days: 90
+      - name: Persist snapshots for future comparisons
+        env:
+          SNAPSHOT: ${{ needs.plan.outputs.snapshot }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          git config user.name 'rma-bot'
+          git config user.email 'rma-bot@users.noreply.github.com'
+          git add data/analysis data/profiles data/sitemaps
+          if ! git diff --cached --quiet; then
+            git commit -m "RMA analytical snapshot $SNAPSHOT"
+            git pull --rebase origin "$BRANCH"
+            git push origin "HEAD:$BRANCH"
+          fi

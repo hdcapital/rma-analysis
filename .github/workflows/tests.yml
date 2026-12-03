@@ -1,0 +1,25 @@
+name: Tests
+on:
+  push:
+    paths: ['rma/**', 'tests/**', 'config/**', '.github/workflows/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s tests -v
+      - name: Generate illustrative two-month report
+        run: python -m rma.demo --output /tmp/rma-demo
+      - name: Check report controls
+        run: node tests/report-ui.cjs /tmp/rma-demo/analysis/demo-2026-12/report.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: illustrative-report-NOT-LIVE-DATA
+          path: /tmp/rma-demo/analysis/demo-2026-12/report.html

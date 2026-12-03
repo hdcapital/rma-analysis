@@ -22,7 +22,6 @@ import csv
 import datetime as dt
 import glob
 import gzip
-import html
 import json
 import os
 import re
@@ -31,48 +30,27 @@ import zlib
 
 from . import config
 from .http import Blocked, get
-
-NG_STATE = re.compile(r'<script id="ng-state" type="application/json">(.*?)</script>', re.S)
-LD_JSON = re.compile(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', re.S)
-TITLE = re.compile(r"<title>(.*?)</title>", re.S)
-META = re.compile(r'<meta\s+(?:name|property)="([^"]+)"\s+content="([^"]*)"', re.S)
-CANON = re.compile(r'<link\s+rel="canonical"\s+href="([^"]+)"')
+from .document import embedded
 
 PATH_PREFIX = {"agent": "real-estate-agent", "agency": "real-estate-agency",
                "broker": "mortgage-broker"}
 
 
 def extract(page_html):
-    """Pull all embedded data out of a page. Drops translation strings only."""
-    rec = {"ng_state": None, "ld_json": [], "meta": {}}
-    m = NG_STATE.search(page_html)
-    if m:
-        try:
-            state = json.loads(m.group(1))
-            rec["ng_state"] = {k: v for k, v in state.items()
-                               if not k.startswith("transloco:") and not k.startswith("__ngh")}
-        except json.JSONDecodeError:
-            rec["ng_state_raw"] = m.group(1)
-    for block in LD_JSON.findall(page_html):
-        try:
-            rec["ld_json"].append(json.loads(block))
-        except json.JSONDecodeError:
-            rec["ld_json"].append({"_raw": block})
-    t = TITLE.search(page_html)
-    rec["meta"]["title"] = html.unescape(t.group(1).strip()) if t else ""
-    for k, v in META.findall(page_html):
-        rec["meta"][k] = html.unescape(v)
-    c = CANON.search(page_html)
-    rec["meta"]["canonical"] = c.group(1) if c else ""
-    return rec
+    """Retain raw HTML and embedded data for reproducible extraction."""
+    return embedded(page_html)
 
 
 def latest_entities():
     snaps = sorted(glob.glob(os.path.join(config.DATA_DIR, "sitemaps", "*-*-*", "entities.csv.gz")))
+    snaps = [s for s in snaps if os.path.exists(os.path.join(os.path.dirname(s), "manifest.json"))
+             and json.load(open(os.path.join(os.path.dirname(s), "manifest.json")))["entity_scope_complete"]]
     if not snaps:
         sys.exit("No sitemap snapshot found - run `python -m rma.sitemaps` first.")
     with gzip.open(snaps[-1], "rt", encoding="utf-8") as f:
-        return snaps[-1], list(csv.DictReader(f))
+        # Stable profile identity across renames and duplicate sales/leasing URLs.
+        rows = {(r["entity_type"], r["code"]): r for r in csv.DictReader(f)}
+        return snaps[-1], list(rows.values())
 
 
 def page_urls(e, pages):
@@ -96,44 +74,70 @@ def main():
                     help="comma list: overview,reviews,properties")
     ap.add_argument("--limit", type=int, default=0, help="stop after N pages (testing)")
     ap.add_argument("--delay", type=float, default=config.PROFILE_DELAY)
+    ap.add_argument("--snapshot-id", default=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ"))
     args = ap.parse_args()
+    if not 1 <= args.shards <= 10 or not 0 <= args.shard < args.shards or args.limit < 0 or args.delay < 1:
+        ap.error("Require 1–10 shards, 0 <= shard < shards, limit >= 0 and delay >= 1 second")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", args.snapshot_id):
+        ap.error("Invalid snapshot-id")
 
     snap, entities = latest_entities()
     types = set(args.types.split(","))
     pages = [p.strip() for p in args.pages.split(",") if p.strip()]
+    if not types or not types <= set(PATH_PREFIX) or not pages or not set(pages) <= {"overview", "reviews", "properties"}:
+        ap.error("Invalid types or pages")
     todo = [e for e in entities
             if e["entity_type"] in types and e["entity_type"] in PATH_PREFIX
             and "overview" in e["pages"]  # skip listing-only stubs
-            and in_shard(e["code"] + e["slug"], args.shard, args.shards)]
+            and in_shard(e["entity_type"] + e["code"], args.shard, args.shards)]
+    # A deterministic hash sample avoids alphabetic bias and keeps the same
+    # panel on later runs. New discoveries can still shift the sample boundary.
+    todo.sort(key=lambda e: (zlib.crc32((e["entity_type"] + e["code"]).encode()), e["code"]))
 
-    today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    today = args.snapshot_id
     out_dir = os.path.join(config.DATA_DIR, "_bulk", f"profiles-{today}")
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, f"shard-{args.shard:02d}.jsonl.gz")
+    planned = sum(1 for e in todo for _ in page_urls(e, pages))
+    manifest = {"snapshot_id": today, "shard": args.shard, "shards": args.shards,
+                "inventory_entities": len(entities),
+                "inventory_sales_agents": sum(e["entity_type"] == "agent" and "sales" in e["verticals"] for e in entities),
+                "planned_pages": min(planned, args.limit) if args.limit else planned,
+                "limit": args.limit, "types": sorted(types), "pages": pages,
+                "sitemap_snapshot": os.path.basename(os.path.dirname(snap)),
+                "sampling": "Deterministic hash panel; limited runs are not a census"}
+    with open(os.path.join(out_dir, f"shard-{args.shard:02d}.manifest.json"), "w") as f:
+        json.dump(manifest, f, indent=2)
 
     done = set()
     if os.path.exists(out_path):
         try:
             with gzip.open(out_path, "rt", encoding="utf-8") as f:
                 for line in f:
-                    done.add(json.loads(line)["url"])
-        except (EOFError, OSError, json.JSONDecodeError):
-            pass  # truncated tail from an interrupted run; keep what parsed
+                    rec = json.loads(line)
+                    if rec.get("status") == 200:
+                        done.add(rec["url"])
+        except (EOFError, OSError, json.JSONDecodeError) as exc:
+            sys.exit(f"Corrupt checkpoint {out_path}: {exc}. Preserve it and start a new snapshot-id.")
     print(f"snapshot {snap}: {len(todo):,} profiles in shard {args.shard}/{args.shards}, "
           f"{len(done):,} pages already done")
 
-    fetched = errors = 0
+    fetched = errors = considered = 0
     first_ok = False
     with gzip.open(out_path, "at", encoding="utf-8") as out:
         for e in todo:
             for vertical, page, url in page_urls(e, pages):
+                if args.limit and considered >= args.limit:
+                    break
+                considered += 1
                 if url in done:
                     continue
-                if args.limit and fetched >= args.limit:
-                    break
+                blocked = None
                 try:
                     status, body = get(url, delay=args.delay)
                 except Blocked as b:
+                    blocked = str(b)
+                    status, body = b.status, None
                     if not first_ok:
                         print(
                             "\nBLOCKED: RateMyAgent refused the crawler (" + str(b) + ").\n"
@@ -142,11 +146,12 @@ def main():
                     else:
                         print(f"\nBlocked part-way ({b}); progress saved, re-run to resume.",
                               file=sys.stderr)
-                    sys.exit(3)
                 rec = {"url": url, "entity_type": e["entity_type"], "code": e["code"],
                        "slug": e["slug"], "vertical": vertical, "page": page,
                        "fetched_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
                        "status": status, "sitemap_snapshot": os.path.basename(os.path.dirname(snap))}
+                if blocked:
+                    rec["error"] = blocked
                 if body:
                     first_ok = True
                     rec.update(extract(body))
@@ -154,10 +159,13 @@ def main():
                     errors += 1
                 out.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
                 fetched += 1
+                if blocked:
+                    out.flush()
+                    sys.exit(3)
                 if fetched % 250 == 0:
                     out.flush()
                     print(f"  {fetched:,} pages ({errors} errors)")
-            if args.limit and fetched >= args.limit:
+            if args.limit and considered >= args.limit:
                 break
     print(f"done: {fetched:,} pages fetched, {errors} errors -> {out_path}")
 

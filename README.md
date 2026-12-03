@@ -1,41 +1,126 @@
-# rma-analysis
+# RateMyAgent investment monitor
 
-Outside-in data on RateMyAgent (Renowned, ASX: RMY): how many agents, agencies and brokers are on the platform, how that changes week to week, and (once access is granted) everything on each profile.
+A Python program that runs in **GitHub Actions** and builds an outside-in dataset on Australian RateMyAgent / Renowned (ASX: RMY). No paid scraping service, database server or Python packages are needed. Python 3.12+.
 
-No packages to install; it only uses standard Python.
+**Current status:** the sitemap collector has been tested against the live site. A complete entity inventory is included in `data/sitemaps/2026-12-03/` (snapshot date is UTC): **38,500 agents, 9,561 agencies and 993 mortgage brokers**. These are distinct sitemap profile codes, not verified active or paying accounts. Profile pages returned **403 Forbidden** during live testing. The profile extraction and investment reporting pipeline passes synthetic tests, but its field mappings still need validation on accessible real profiles. It is not currently producing live subscriber, tier or churn figures.
 
-## 1. Sitemap tracker (works now)
+## Start here — GitHub only
 
-RateMyAgent publishes sitemaps listing every public profile, listing and suburb page. Each run saves:
+1. Open [Actions](https://github.com/hdcapital/rma-analysis/actions).
+2. Choose **RMA sitemap snapshot → Run workflow**. Leave “skip properties” ticked for a quicker run. The inventory and history are saved under `data/sitemaps/`. A weekly GitHub schedule is already included (Sunday 18:43 UTC).
+3. To check profile access, choose **RMA profile collection → Run workflow**, with `types=agent`, `pages=overview`, `shards=1`, `delay=3`, `limit=5`. A refusal fails the run and preserves diagnostics; it never generates a zero-subscriber result.
+4. When profile access works, inspect the `field_inventory.csv` artifact and check the extracted fields against a few real profiles. Configure mappings as described below. Then use `limit=1000` for a repeatable sample, or `limit=0` for the entire eligible inventory.
+5. Enable the monthly schedule by setting **Settings → Secrets and variables → Actions → Variables → New repository variable**: `RMA_PROFILE_ACCESS = enabled`. The monthly run is on the 2nd at 18:17 UTC (the 3rd in eastern Australia), using one job, a three-second delay and a 1,000-page sample. It remains disabled until this variable is set. Edit the workflow defaults if you want a different recurring sample size.
+6. After a successful profile run, read the **Actions run summary** and download **investor-reports-…**. Unzip it and open **report.html**. Tables are searchable and sortable, and can be downloaded as CSVs. Normalised snapshots and reports are also committed under `data/analysis/`, so subsequent runs can compare them.
 
-| File (in `data/sitemaps/DATE/`) | What it tells you |
-|---|---|
-| `entities.csv.gz` | Every agent, agency and mortgage broker profile: code, name, sales/leasing, whether it has a reviews page and a properties page |
-| `entity_changes.csv` | Profiles added or removed since the previous snapshot |
-| `agency_listings.csv` | Number of active sales, sold and leasing listing pages per agency |
-| `localities.csv` | Suburb pages by state and postcode |
-| `properties_by_postcode.csv` | Property pages per postcode |
-| `group_counts.csv` | URL count for every sitemap |
-| `data/sitemaps/history.csv` | **The time series**: one row per run with totals, adds and removals |
+If Actions says repository writes are restricted, allow **Read and write permissions** under Settings → Actions → General → Workflow permissions. Branch protection may require the bot to use a dedicated writable branch. Schedules run from the default branch; GitHub can delay schedules or disable them after inactivity in public repositories.
 
-The full listing and property URL lists are too large for the repo, so they're attached to a GitHub Release named `sitemaps-DATE`.
+## What it produces
 
-**Automated:** point the Cloudflare scheduler at the workflow **"RMA sitemap snapshot"** (`sitemaps.yml`). Weekly is plenty. A full run with properties takes roughly 30–60 minutes.
+| Your research question | Output | Interpretation |
+|---|---|---|
+| Branded/premium profiles, gallery, video testimonials | `agents.csv`, `tiers.csv`, field evidence and confidence | Subject-scoped explicit plan labels or positive premium/branded flags; gallery/video alone do not establish payment. Unknown stays unknown. |
+| New paying agents, churn, upgrades/downgrades | `changes.csv`, `cohorts.csv`, `trend.csv` | First observed paid is separate from conversion. Explicit paid → free is **possible** churn. Missing profiles and disappearing features are not churn. |
+| Review dates and early warning | `review_dates.csv`, `review_watchlist.csv` | Latest visible review, exact/approximate date, review-count change per 30 days, paid profiles with no count growth, and old reviews before possible churn. |
+| Active versus dormant | `agents.csv`, `states.csv` | Recent review observed / only old reviews observed / no reviews / unknown. Old visible reviews alone do not prove dormancy. |
+| Agency / franchise concentration | `franchises.csv`, agency and agency code in `agents.csv` | Counts and share of observed paid proxies by configured franchise name patterns. Unmatched agencies are “Other / unclassified”, not assumed independent. |
+| State penetration | `states.csv` and `config/licensed_agents.csv` | State comes from the agent's own profile, not a sold property's address. Supply dated, sourced, comparable licence counts to calculate observed profiles per licence. |
+| Leaderboards / awards versus paying | `award_entries.csv`, `awards_comparison.csv` | Store subject-scoped award and leaderboard entries and compare paid-proxy incidence. Unknown awards are separate from an explicitly empty list. |
+| Sales, prices and days on market | `sales.csv`, headline metrics in `agents.csv` | Public structured metrics and visible sold cards. Asking/guide prices are not treated as sold prices. Unavailable prices/DOM stay blank. |
+| Bottom-up ARR and reported revenue | State/tier/franchise list-price scenario columns; `revenue_comparison.csv` | Observed paid proxies × annual prices. **Not actual ARR or a national revenue estimate.** Optional comparable revenue input is explicitly labelled as a sample ratio. |
+| Data quality / audit trail | `field_coverage.csv`, `fetch_failures.csv`, `summary.json`, `snapshot.json.gz` | Source URL, observation time, per-field extraction source, conflicts, record hash, config version, attempted/planned pages, inventory denominator and received/expected shards. |
 
-**On your PC:** double-click `run_sitemaps.bat` (skips the big property sitemap).
+The HTML report includes all these tables. Empty tables have a `no_rows` header rather than fabricated records. No profile data means **no analytical snapshot**.
 
-## 2. Profile collector (needs Renowned to allowlist us)
+## Access and collection behaviour
 
-Profile pages are behind bot protection and refuse our crawler with **403 Forbidden**. The crawler always identifies itself honestly as:
+The collector identifies itself as:
 
-```
+```text
 hdcp-research-bot/1.0 (+https://hdcp.com.au)
 ```
 
-Ask Renowned to allowlist that User-Agent and agree a request rate. To check whether it's working, double-click `test_access.bat`. It tries 5 pages and tells you **ACCESS OK** or **NOT ALLOWLISTED YET**.
+Profile access currently needs Renowned to permit the crawler, for example by allowlisting its requests and agreeing a rate, or by providing an authorised HTML/data export. It may need to allow the runner's source IP as well as the User-Agent. The program does not bypass bot protection, rotate proxies, use private API endpoints or impersonate a browser. It checks `robots.txt`, limits requests to the public Australian HTTPS host, retries transient failures with backoff/Retry-After and stops on 401/403.
 
-Once allowed, run the workflow **"RMA profile collection"** (`profiles.yml`). It keeps everything each page carries: all the embedded app data (ratings, review counts, sales, awards, profile features and anything else the page loads), structured data and page tags. Raw data goes to a Release named `profiles-DATE`. `data/profiles/DATE/field_inventory.csv` lists every field found, how often it appears and example values, so we can choose what to analyse.
+Manual profile jobs can use 1–10 shards; at most **two** run concurrently. A shard number is a partition, not necessarily a simultaneous worker. Overall concurrent request rate is at most `2 / delay`, and initially `1 / delay` with the default one-job setting. Keep it within the agreed rate. Full collections may exceed GitHub's six-hour per-job limit: use more shards, or smaller runs. There is no automatic crawl through every historical review or property page: the collector saves the requested overview/reviews/properties page and the server-embedded data visible there, without inventing pagination/API endpoints. Review and property histories are always marked incomplete.
 
-Defaults: 10 parallel jobs, 2 seconds between requests each (about 5 pages per second overall). An overview-only run of ~80k pages takes about 4.5 hours. Reviews and properties pages are better collected as separate runs (`pages` input) so no job exceeds GitHub's 6-hour limit.
+Raw compressed HTML/JSON and field inventories are saved as Actions artifacts (90-day retention, subject to repository settings). Download raw artifacts if you need a permanent archive. Normalised snapshots remain in Git history. The existing sitemap workflow additionally preserves large listing/property URL lists in GitHub Releases. Repository contents and Releases have this repository's visibility.
 
-Settings (crawler name, delays) live in `rma/config.py`.
+The limit is **pages per shard**, not agents. An overview-only one-shard 1,000-page run provides up to 1,000 agent observations. The deterministic hash ordering avoids an alphabetical sample and usually revisits the same panel. Additions/removals can move the sample boundary; coverage and matched counts are reported and no national extrapolation is performed. Sales and leasing versions of the same agent are deduplicated by stable profile code; investment analysis currently uses sales-agent overviews only. Agencies and brokers remain available in the raw collector and sitemap inventory.
+
+## Tier and ARR assumptions
+
+`config/analysis.json` contains the assumptions, date and source. The initial **illustrative annual list-price scenarios in AUD** are:
+
+| Observed plan | Annual billing / monthly billing for a year |
+|---|---:|
+| Build | $648–$720 |
+| Amplify | $1,296–$1,440 |
+| Attract | $1,458–$1,620 |
+| Positive paid feature, exact plan unknown | $648–$1,620 |
+
+Source: [Renowned Australian pricing](https://renowned.com/au/pricing), checked 4 December 2026. These endpoints are pricing scenarios, not statistical confidence bounds. The tax basis is unverified; no GST adjustment is made. Refresh the numbers before relying on them. `realisation_factor` lets you model discounts, but cannot resolve trial accounts, agency/network bundles, legacy pricing or separate products. Multiple paid-looking agents might share one agency contract. Unknown tiers are excluded, so a displayed dollar figure is neither a verified lower nor upper bound on company revenue. Premium is not assumed to distinguish Amplify from Attract.
+
+Populate `config/reported_revenue.csv` only with a sourced annualised revenue figure and clearly stated scope. Comparing an Australian agent sample with whole-group/global or advertising revenue would not be a reconciliation. The program does not scrape or invent a reported-revenue figure.
+
+`config/licensed_agents.csv` deliberately starts blank: each state must have a positive count, date, definition and source. Agent licences, certificates, representatives, corporate licences and actively trading agents are different populations. Use a consistent denominator; otherwise the ratio is not market penetration. A sampled numerator is not national/state-wide penetration even with a good denominator.
+
+## Validate and adapt profile extraction
+
+The live profile schema is **not yet validated**, because collection was refused. Do this before interpreting the results:
+
+1. Obtain a small successful collection with known free and paid profiles. Download a raw `shard-XX.jsonl.gz` and inspect `field_inventory.csv`.
+2. Inspect the agent's own object in `ng_state` or JSON-LD. Automatic selection requires the object's `agentCode`, `agentId`, `code`, `id`, `profileCode` or canonical URL to match the current profile. Competitor objects cannot supply the subject's plan. JSON objects keyed only by a parent code, or using an unrecognised identity field, require a small adapter change in `rma/normalise.py` after inspecting the real schema.
+3. If necessary, configure `profile_object_paths` (absolute JSON pointers into the collected record, with `*` matching one dict/list level). Set `field_paths` to pointers **relative to each matched profile object**. Identity checks still apply to configured roots.
+
+Illustrative configuration only — replace with the actual observed schema:
+
+```json
+{
+  "profile_object_paths": ["/ng_state/response/body/agent"],
+  "field_paths": {
+    "explicit_tier": ["/subscription/planName"],
+    "state": ["/address/state"],
+    "review_count": ["/stats/reviewsTotal"]
+  }
+}
+```
+
+4. Check `field_coverage.csv` and individual evidence paths. Conflicting values become unknown. Unknown state is retained. A page that cannot be identified as a profile is rejected, even if its HTTP status is 200.
+5. Add a de-identified real fixture to `tests/` once access permits it. Current fixtures are synthetic, and the HTML fallback is based on publicly indexed profile structure, not an accessible live HTML validation.
+
+Changing analysis configuration changes its hash and suppresses cross-version tier transitions. Reprocess old raw snapshots with the same configuration if you want a comparable series. Comparisons over gaps longer than 62 days are suppressed. Cohorts are **first-observed-paid cohorts**, with latest snapshot per calendar month and explicit coverage; they are not acquisition cohorts. Dates describe observation endpoints, not exact dates of subscription changes.
+
+## Run on a computer
+
+From this repository's folder:
+
+```bash
+python -m rma.sitemaps --entities-only
+python -m rma.profiles --types agent --pages overview --limit 5 --delay 3 --snapshot-id check-001
+python -m rma.inventory data/_bulk/profiles-check-001
+python -m rma.analyse data/_bulk/profiles-check-001 --snapshot-id check-001
+```
+
+For visible review/property pages as well, use `--pages overview,reviews,properties` and increase the page limit. Analyse the combined collection with overviews; a reviews-only run cannot independently create an agent snapshot.
+
+Reusing the same `--snapshot-id`, shard settings and local raw directory skips previously successful URLs. Failed URLs can be retried. A corrupt gzip checkpoint fails loudly instead of silently discarding data. GitHub re-runs do **not** automatically restore an earlier run's raw artifacts: download those first if resuming locally. Each new workflow run has a unique snapshot identifier, including runs on the same day. Limited sitemap tests use a separate `sitemaps_partial/` directory and cannot replace the complete baseline. Failed sitemap fetches never produce a completed inventory. Same-day sitemap history is updated rather than appended twice.
+
+Windows helpers `run_sitemaps.bat` and `test_access.bat` remain available.
+
+## Tests and example report
+
+```bash
+python -m unittest discover -s tests -v
+python -m rma.demo --output demo-output
+```
+
+Open `demo-output/analysis/demo-2026-12/report.html`. It is prominently marked **ILLUSTRATIVE DEMO — NOT LIVE DATA**. The Tests workflow also provides this report as an artifact. Fixtures exercise extraction, subject isolation, date precision, observed-versus-missing status, pricing, cohorts, CSV safety, source validation and the complete two-month reporting flow. They do not establish that the currently blocked production profile schema matches the candidate field aliases.
+
+## Source references
+
+- [Public sitemap](https://www.ratemyagent.com.au/sitemap.xml) and [robots.txt](https://www.ratemyagent.com.au/robots.txt): tested directly.
+- [RateMyAgent FAQ](https://www.ratemyagent.com.au/faq): reviews and award eligibility are not evidence of payment.
+- [Renowned pricing](https://renowned.com/au/pricing): current plan names and illustrative prices.
+- [RateMyAgent premium profile explanation](https://www.ratemyagent.com.au/blog/post/premium-profile): historical product description; not used as current pricing.
+- [GitHub workflow triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).

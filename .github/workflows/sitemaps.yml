@@ -1,19 +1,21 @@
 name: RMA sitemap snapshot
 
-# Triggered by the Cloudflare scheduler (workflow_dispatch). Suggested cadence: weekly.
+# Weekly GitHub schedule; workflow_dispatch also supports an external scheduler.
 on:
+  schedule:
+    - cron: '43 18 * * 0'
   workflow_dispatch:
     inputs:
       skip_properties:
         description: "Skip the ~6.7m-URL property sitemap (faster run)"
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
 
 concurrency:
-  group: rma-sitemaps
+  group: rma-data-writer
   cancel-in-progress: false
 
 jobs:
@@ -29,7 +31,7 @@ jobs:
 
       - name: Snapshot sitemaps
         env:
-          RMA_SKIP_PROPERTIES: ${{ inputs.skip_properties && '1' || '0' }}
+          RMA_SKIP_PROPERTIES: ${{ github.event_name == 'schedule' && '1' || (inputs.skip_properties && '1' || '0') }}
         run: python -m rma.sitemaps
 
       - name: Commit summaries
@@ -37,9 +39,10 @@ jobs:
           git config user.name "rma-bot"
           git config user.email "rma-bot@users.noreply.github.com"
           git add data/sitemaps
-          git commit -m "Sitemap snapshot $(date -u +%F)" || echo "nothing to commit"
+          if ! git diff --cached --quiet; then git commit -m "Sitemap snapshot $(date -u +%F)"; fi
           git pull --rebase origin "${GITHUB_REF_NAME}"
           git push
+          cat data/sitemaps/history.csv >> "$GITHUB_STEP_SUMMARY"
 
       - name: Attach full listing/property URL lists to a Release
         env:

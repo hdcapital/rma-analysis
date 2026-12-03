@@ -1,0 +1,28 @@
+{
+  "snapshot_date": "2026-12-03",
+  "entity_scope_complete": true,
+  "groups_collected": [
+    "sales-agents",
+    "agencies-sales",
+    "sales-listings-active",
+    "sales-listings-sold",
+    "sales-locality",
+    "sales-city",
+    "sales-state",
+    "agencies-leasing",
+    "leasing-listings",
+    "leasing-locality",
+    "leasing-city",
+    "leasing-state",
+    "finance-agents",
+    "finance-locality",
+    "finance-city",
+    "finance-state",
+    "blog",
+    "properties"
+  ],
+  "entities_only": false,
+  "properties_skipped": false,
+  "migrated_from_commit": "13bdf4dce7a6d8ba4128edef97f8c8e9dcf3b4a4",
+  "notes": "Existing complete live snapshot preserved from the repository. Sitemap membership is not subscription status, activity or verified churn."
+}
