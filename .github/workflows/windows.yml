@@ -1,7 +1,7 @@
 name: Windows one-click launcher
 on:
   push:
-    paths: ['RUN_RMA.bat', 'scripts/start-local.ps1', 'rma/local.py', 'tests/test_local.py', '.github/workflows/windows.yml']
+    paths: ['RUN_RMA.bat', 'scripts/**', 'rma/**', 'tests/**', '.github/workflows/windows.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -20,6 +20,16 @@ jobs:
           $dest = Join-Path $env:RUNNER_TEMP 'RMA Local Test'
           New-Item -ItemType Directory -Path $dest | Out-Null
           Copy-Item -Path .\* -Destination $dest -Recurse -Force
+          $update = Join-Path $env:RUNNER_TEMP 'RMA Update Test'
+          New-Item -ItemType Directory -Force -Path (Join-Path $update 'payload\rma') | Out-Null
+          Copy-Item .\scripts\apply-local-update.ps1 $update
+          foreach ($name in @('browser.py', 'profiles.py', 'analyse.py', 'local.py')) {
+            Copy-Item (Join-Path 'rma' $name) (Join-Path $update 'payload\rma')
+          }
+          $settingsBefore = (Get-FileHash (Join-Path $dest 'local-settings.json')).Hash
+          & (Join-Path $update 'apply-local-update.ps1') -Target $dest -NoRun
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($settingsBefore -ne (Get-FileHash (Join-Path $dest 'local-settings.json')).Hash) { throw 'Updater changed user settings' }
           Set-Location $dest
           $env:RMA_NO_PAUSE = '1'
           & .\RUN_RMA.bat -SelfTest

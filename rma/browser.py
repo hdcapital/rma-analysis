@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import sys
 import time
+from urllib.parse import urlsplit
 
 from .http import Blocked, robots_delay, validate_url
 
@@ -33,8 +34,12 @@ def classify(status, title, text):
 
 class BrowserFetcher:
     def __init__(self, *, headed=False, timeout_ms=30000, ready_ms=15000,
-                 diagnostics="data/_bulk/browser-diagnostics", playwright_factory=None):
+                 diagnostics="data/_bulk/browser-diagnostics", playwright_factory=None,
+                 verification_wait=0, profile_dir=None):
         self.headed, self.timeout_ms, self.ready_ms = headed, timeout_ms, ready_ms
+        if not 0 <= verification_wait <= 600 or (verification_wait and not headed):
+            raise ValueError("Manual verification requires a visible browser and a wait of 0-600 seconds")
+        self.verification_wait, self.profile_dir = verification_wait, profile_dir
         self.diagnostics = Path(diagnostics)
         self.factory = playwright_factory
         self.runtime = self.browser = self.context = self.page = None
@@ -43,6 +48,7 @@ class BrowserFetcher:
         self.last_request_at = None
         self.responses = []
         self.blocked_redirect = None
+        self.document_response = None
 
     def __enter__(self):
         if self.factory is None:
@@ -53,10 +59,14 @@ class BrowserFetcher:
             self.factory = sync_playwright
         try:
             self.runtime = self.factory().start()
-            self.browser = self.runtime.chromium.launch(headless=not self.headed)
-            self.context = self.browser.new_context(viewport={"width": 1440, "height": 1000},
-                                                    locale="en-AU", accept_downloads=False)
-            self.page = self.context.new_page()
+            options = dict(viewport={"width": 1440, "height": 1000}, locale="en-AU", accept_downloads=False)
+            if self.profile_dir:
+                self.context = self.runtime.chromium.launch_persistent_context(
+                    str(Path(self.profile_dir).resolve()), headless=not self.headed, **options)
+            else:
+                self.browser = self.runtime.chromium.launch(headless=not self.headed)
+                self.context = self.browser.new_context(**options)
+            self.page = self.context.pages[0] if self.profile_dir and self.context.pages else self.context.new_page()
             self.page.on("response", self._response)
             self.page.route("**/*", self._route)
         except Exception:
@@ -93,6 +103,49 @@ class BrowserFetcher:
         request = response.request
         if request.is_navigation_request() and request.frame == self.page.main_frame:
             self.responses.append({"url": response.url, "status": response.status})
+            self.document_response = response
+
+    def _check_access(self, url, status, title, text):
+        refusal = classify(status, title, text)
+        if not refusal:
+            return status
+        # The local user may interact with the site's own verification UI.
+        # No automatic clicks, reloads, challenge solving or network retries.
+        if not self.verification_wait or status in (401, 429):
+            raise Blocked(refusal, status=status)
+        self.last_metadata["manual_verification"] = "waiting"
+        print(f"\nRateMyAgent has blocked this page or requested verification.\n"
+              f"The browser will stay open for {self.verification_wait:g} seconds.\n"
+              "If it offers a verification check, complete it in the browser.\n"
+              "Collection resumes only when the requested profile loads successfully.\n"
+              "If it only says blocked, close the browser to stop.\n", flush=True)
+        deadline = time.monotonic() + self.verification_wait
+        while time.monotonic() < deadline:
+            if self.page.is_closed():
+                self.last_metadata["manual_verification"] = "browser_closed"
+                raise Blocked("Browser closed before access was established", status=status)
+            self.page.wait_for_timeout(500)
+            if self.blocked_redirect:
+                raise Blocked(self.blocked_redirect, status=status)
+            try:
+                validate_url(self.page.url)
+                current = self.responses[-1]["status"] if self.responses else status
+                title = self.page.title()
+                text = self.page.locator("body").inner_text(timeout=1000)
+                same_profile = urlsplit(self.page.url).path.rstrip("/") == urlsplit(url).path.rstrip("/")
+                if current == 200 and same_profile and not classify(current, title, text):
+                    if self.document_response is not None:
+                        self.server_html = self.document_response.text()
+                    self.last_metadata.update({"manual_verification": "access_established", "http_status": current,
+                                               "title": title, "final_url": self.page.url})
+                    print("Profile access established. Continuing collection...", flush=True)
+                    return current
+            except Exception:
+                # Reading a document during a user-triggered navigation can fail.
+                # Wait for the next stable document within the same bounded window.
+                continue
+        self.last_metadata["manual_verification"] = "timed_out"
+        raise Blocked("Access was not established during the manual verification window", status=status)
 
     def _capture(self, url, reason):
         key = hashlib.sha256(url.encode()).hexdigest()[:16]
@@ -111,6 +164,7 @@ class BrowserFetcher:
 
     def get(self, url, delay=3):
         self.responses, self.blocked_redirect = [], None
+        self.document_response = None
         self.server_html = None
         self.last_metadata = {"transport": "browser", "engine": "chromium", "headed": self.headed,
                               "requested_url": url, "observed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -128,9 +182,7 @@ class BrowserFetcher:
             title = self.page.title()
             text = self.page.locator("body").inner_text(timeout=5000)
             self.last_metadata.update({"http_status": status, "title": title, "final_url": self.page.url})
-            refusal = classify(status, title, text)
-            if refusal:
-                raise Blocked(refusal, status=status)
+            status = self._check_access(url, status, title, text)
             if status in (404, 410):
                 self.last_metadata["readiness"] = "not_found"
                 return status, None
@@ -172,6 +224,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("url")
     ap.add_argument("--headed", action="store_true")
+    ap.add_argument("--verification-wait", type=float, default=0)
+    ap.add_argument("--browser-profile", default=None)
     ap.add_argument("--output", default="data/_bulk/browser-probe")
     args = ap.parse_args()
     validate_url(args.url)
@@ -180,7 +234,8 @@ def main():
     result = {"url": args.url, "outcome": "failed"}
     code = 2
     try:
-        with BrowserFetcher(headed=args.headed, diagnostics=out) as browser:
+        with BrowserFetcher(headed=args.headed, diagnostics=out,
+                            verification_wait=args.verification_wait, profile_dir=args.browser_profile) as browser:
             try:
                 status, body = browser.get(args.url)
                 if status == 200 and body:

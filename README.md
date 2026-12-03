@@ -6,7 +6,7 @@ A Python program that runs in **GitHub Actions** and builds an outside-in datase
 
 ## One-click Windows version
 
-Extract the ZIP, then double-click **RUN_RMA.bat**. It installs Python through Windows App Installer if needed, creates a local environment, installs Chromium, refreshes the inventory, collects up to 100 profile pages in a visible browser, and opens the report. Internet is required. First setup takes several minutes. Keep the extracted folder to retain snapshots; each run makes a new snapshot. Edit `local-settings.json` to change the page limit (0 means all) and delay. `logs/` contains setup and run output. Access failures open a status page with diagnostics. This does not remove the live access limitation described above. See `START_HERE.txt`.
+Extract the ZIP, then double-click **RUN_RMA.bat**. It installs Python through Windows App Installer if needed, creates a local environment, installs Chromium, refreshes the inventory, collects up to 100 profile pages in a visible browser, and opens the report. Internet is required. First setup takes several minutes. Keep the extracted folder to retain snapshots; each run makes a new snapshot. Edit `local-settings.json` to change the page limit (0 means all) and delay. `logs/` contains setup and run output. If the site requests verification, the local browser now waits up to three minutes for you to complete the site's own check. It resumes only once the requested profile returns HTTP 200. A dedicated `.browser-profile/` folder keeps this program's session between runs; your personal Chrome profile is not used. Close the browser if it only shows a block. Access failures open a status page with diagnostics, and a wholly blocked run skips analysis cleanly. This does not remove the live access limitation described above. See `START_HERE.txt`.
 
 ## Start here — GitHub only
 
@@ -52,7 +52,7 @@ python -m rma.browser https://www.ratemyagent.com.au/real-estate-agent/jacob-hos
 
 On Windows, double-click **install_browser.bat**, then **test_access.bat**. The access check does not need a sitemap inventory. For collection, add `--headed` to the usual `python -m rma.profiles` command. Headed mode needs a desktop; GitHub uses headless Chromium.
 
-The browser uses Chromium's actual user agent and normal session cookies. It does not modify automation fingerprints, use rotating proxies, import login sessions or solve CAPTCHAs. A 401/403/429 or verification page stops the run and saves diagnostics. A heading timeout is a rendering failure, not an empty profile. Failed attempts never count as subscriber churn. Browser tests exercise real JavaScript rendering against intercepted local fixtures; the separate live probe tests access from GitHub without a bulk crawl.
+The browser uses Chromium's actual user agent and normal session cookies. It does not modify automation fingerprints, use rotating proxies, import login sessions or solve CAPTCHAs. Unattended runs stop on 401/403/429 or a verification page. Local headed runs may wait for manual verification (`--verification-wait 180`); 401/429 still stop immediately. Persistent refusals save diagnostics and stop. The program never clicks or solves a live CAPTCHA. A heading timeout is a rendering failure, not an empty profile. Failed attempts never count as subscriber churn. Browser tests exercise real JavaScript rendering against intercepted local fixtures; the separate live probe tests access from GitHub without a bulk crawl.
 
 ## Access and collection behaviour
 

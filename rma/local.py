@@ -1,6 +1,7 @@
 """One-click desktop orchestration; output and history remain in this folder."""
 import datetime as dt
 import html
+import gzip
 import json
 from pathlib import Path
 import subprocess
@@ -20,7 +21,21 @@ def settings(path):
         raise ValueError("delay_seconds must be between 1 and 3600.")
     if type(value.get("refresh_inventory", True)) is not bool:
         raise ValueError("refresh_inventory must be true or false.")
-    return limit, delay, value.get("refresh_inventory", True)
+    wait = value.get("verification_wait_seconds", 180)
+    if type(wait) not in (float, int) or not 0 <= wait <= 600:
+        raise ValueError("verification_wait_seconds must be between 0 and 600.")
+    return limit, delay, value.get("refresh_inventory", True), wait
+
+
+def has_successful_overview(raw):
+    for path in raw.glob("*.jsonl.gz"):
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            for line in f:
+                r = json.loads(line)
+                if (r.get("status") == 200 and not r.get("error") and r.get("entity_type") == "agent"
+                        and r.get("vertical") == "sales" and r.get("page") == "overview"):
+                    return True
+    return False
 
 
 def command(module, *args):
@@ -44,7 +59,7 @@ def status_page(message, raw=None, report=None):
 
 def main():
     try:
-        limit, delay, refresh = settings(ROOT / "local-settings.json")
+        limit, delay, refresh, wait = settings(ROOT / "local-settings.json")
         print(f"Collecting up to {limit or 'all'} profile pages in a visible browser.", flush=True)
         if refresh:
             print("Refreshing the agent inventory...", flush=True)
@@ -54,10 +69,11 @@ def main():
         snapshot = "local-" + dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:6]
         raw = ROOT / "data" / "_bulk" / ("profiles-" + snapshot)
         result = command("rma.profiles", "--transport", "browser", "--headed", "--types", "agent",
+                         "--verification-wait", wait, "--browser-profile", ROOT / ".browser-profile",
                          "--pages", "overview", "--limit", limit, "--delay", delay, "--snapshot-id", snapshot)
         report = ROOT / "data" / "analysis" / snapshot / "report.html"
         # Analyse genuine successes even if collection was interrupted; never invent an empty successful snapshot.
-        if list(raw.glob("*.jsonl.gz")):
+        if has_successful_overview(raw):
             command("rma.inventory", raw)
             analysed = command("rma.analyse", raw, "--snapshot-id", snapshot)
         else:
@@ -67,7 +83,7 @@ def main():
             webbrowser.open(report.resolve().as_uri())
             return 0
         if result == 3:
-            message = "RateMyAgent refused this connection or requested verification. Collection stopped. No CAPTCHA was solved automatically. Local browser access is not guaranteed."
+            message = "RateMyAgent refused this connection or verification did not finish. Collection stopped. No report is generated from blocked pages. If the browser only showed a block with no verification option, please share the saved screenshot below so the failure can be diagnosed."
         elif result:
             message = "Collection stopped because a page or the browser failed. Check the logs and any diagnostics below."
         else:

@@ -1,5 +1,6 @@
 {
   "page_limit": 100,
   "delay_seconds": 3,
-  "refresh_inventory": true
+  "refresh_inventory": true,
+  "verification_wait_seconds": 180
 }

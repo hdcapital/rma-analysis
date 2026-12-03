@@ -7,9 +7,14 @@ import gzip
 import hashlib
 import html
 import json
+import sys
 from pathlib import Path
 
 from .normalise import normalise
+
+
+class NoValidProfiles(ValueError):
+    """Expected no-data outcome, including a collection blocked on its first page."""
 
 
 def write_csv(path, rows, columns):
@@ -191,7 +196,7 @@ def run(raw_dir, output, config_path, licenses_path, revenue_path, snapshot_id):
                 for key in ("latest_observed_review", "review_date_precision", "days_since_observed_review", "activity"):
                     base[key] = row[key]
     if not agents:
-        raise ValueError("No valid sales-agent overview pages: no analytical snapshot written. Check access / field inventory.")
+        raise NoValidProfiles("No valid sales-agent overview pages: no analytical snapshot written. Check access / field inventory.")
     agents = sorted(agents.values(), key=lambda r: r["agent_id"])
     as_of = max(r["observed_at"] for r in agents)[:10]
     snap = {"snapshot_id": snapshot_id, "as_of": as_of, "config_hash": config_hash, "config": config, "agents": agents}
@@ -296,10 +301,15 @@ def main():
     ap.add_argument("--licenses", default="config/licensed_agents.csv")
     ap.add_argument("--revenue", default="config/reported_revenue.csv")
     args = ap.parse_args()
-    out, summary = run(args.raw_dir, args.output, args.config, args.licenses, args.revenue, args.snapshot_id)
+    try:
+        out, summary = run(args.raw_dir, args.output, args.config, args.licenses, args.revenue, args.snapshot_id)
+    except NoValidProfiles as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     print(json.dumps(summary, indent=2))
     print(f"Report: {out / 'report.html'}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

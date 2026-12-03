@@ -22,7 +22,9 @@ sample or 0 for all profiles. A national run can take many hours.
 ACCESS LIMITATION
 The GitHub test received a DataDome 403/CAPTCHA block. Your own connection
 may behave differently, but access is not guaranteed. If blocked, collection
-stops and opens a status page with diagnostics. Do not mistake a blocked run
+waits up to three minutes for you to complete any verification offered in
+the browser. If it only says blocked, close the browser. Unresolved blocks
+stop collection and open a status page with diagnostics. Do not mistake a blocked run
 for zero paying subscribers. The live field mappings remain unverified.
 
 For errors, keep the logs/ folder. Do not delete data/ between monthly runs.

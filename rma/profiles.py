@@ -86,6 +86,8 @@ def main():
     ap.add_argument("--delay", type=float, default=config.PROFILE_DELAY)
     ap.add_argument("--transport", choices=("browser", "http"), default="browser")
     ap.add_argument("--headed", action="store_true", help="Show Chromium locally (browser mode only)")
+    ap.add_argument("--verification-wait", type=float, default=0, help="Seconds for manual verification in a visible browser (0-600)")
+    ap.add_argument("--browser-profile", default=None, help="Dedicated browser session directory; do not use your personal Chrome profile")
     ap.add_argument("--snapshot-id", default=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ"))
     args = ap.parse_args()
     if not 1 <= args.shards <= 10 or not 0 <= args.shard < args.shards or args.limit < 0 or args.delay < 1:
@@ -94,6 +96,10 @@ def main():
         ap.error("Invalid snapshot-id")
     if args.headed and args.transport != "browser":
         ap.error("--headed requires --transport browser")
+    if not 0 <= args.verification_wait <= 600 or (args.verification_wait and not args.headed):
+        ap.error("--verification-wait requires --headed and must be 0-600 seconds")
+    if args.browser_profile and (args.transport != "browser" or args.shards != 1):
+        ap.error("--browser-profile requires browser transport and a single shard")
 
     snap, entities = latest_entities()
     types = set(args.types.split(","))
@@ -144,6 +150,7 @@ def main():
         if args.transport == "browser":
             from .browser import BrowserFetcher
             browser = stack.enter_context(BrowserFetcher(headed=args.headed,
+                verification_wait=args.verification_wait, profile_dir=args.browser_profile,
                 diagnostics=os.path.join(out_dir, f"diagnostics-{args.shard:02d}")))
         fetch = browser.get if browser else get
         out = stack.enter_context(gzip.open(out_path, "at", encoding="utf-8"))

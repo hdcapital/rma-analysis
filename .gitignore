@@ -8,3 +8,5 @@ data/sitemaps_partial/
 .browsers/
 logs/
 LAST_RUN.html
+.browser-profile/
+.updates/
